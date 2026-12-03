@@ -31,6 +31,8 @@ from flows.cophieu68_deploy_full_pipeline.ingestion.dto.extract_models import (
     IndustrySummaryInfo,
     StockFinancialRatios,
     StockFinancialReport,
+    StockFinancialReportSummary,
+    financial_statement_records,
     TradingRecord,
     CRAWL_COMPANY_PROFILE_CONFIG,
     CRAWL_MARKET_LIST_CONFIG,
@@ -46,6 +48,37 @@ from flows.cophieu68_deploy_full_pipeline.ingestion.dto.extract_models import (
 def _build_url(base: str, template: str, **kwargs) -> str:
     """Nối base_url + endpoint template, sau đó substitute {placeholders}."""
     return (base + template).format(**kwargs)
+
+
+def _select_financial_statement_table(
+    reports: Dict[str, pd.DataFrame],
+    hints: tuple[str, ...],
+    preferred: str,
+) -> Optional[pd.DataFrame]:
+    """Select a statement table by indicators instead of relying on HTML table index."""
+    candidates = list(reports.items())
+    candidates.sort(
+        key=lambda item: int(item[0].rsplit("_", 1)[-1])
+        if item[0].startswith("table_") and item[0].rsplit("_", 1)[-1].isdigit()
+        else 10_000
+    )
+
+    normalized_hints = tuple(h.casefold() for h in hints)
+    best_table = reports.get(preferred)
+    best_score = -1
+    for table_name, dataframe in candidates:
+        records = financial_statement_records(dataframe)
+        if not records:
+            continue
+        indicator_text = " ".join(record["indicator"].casefold() for record in records)
+        score = sum(indicator in indicator_text for indicator in normalized_hints)
+        if score > best_score or (
+            score == best_score
+            and table_name == preferred
+        ):
+            best_table = dataframe
+            best_score = score
+    return best_table if best_score >= 0 else None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -114,7 +147,7 @@ class ExtractCophieu68(Cophieu68BeautifulSoupCrawler):
                     symbol=symbol.upper(),
                     report_type="brief",
                     table_index=0,
-                    data=df,
+                    data=StockFinancialReportSummary.from_dataframe(df),
                 )
             except Exception as exc:
                 self.logger.warning("Không parse được financial_brief cho %s: %s", symbol, exc)
@@ -127,7 +160,7 @@ class ExtractCophieu68(Cophieu68BeautifulSoupCrawler):
                     symbol=symbol.upper(),
                     report_type="indexes",
                     table_index=1,
-                    data=df,
+                    data=StockFinancialReportSummary.from_dataframe(df),
                 )
             except Exception as exc:
                 self.logger.warning("Không parse được financial_indexes cho %s: %s", symbol, exc)
@@ -142,15 +175,43 @@ class ExtractCophieu68(Cophieu68BeautifulSoupCrawler):
     # ------------------------------------------------------------------
 
     def crawl_business_plan(self, symbol: str) -> Optional[Dict]:
-        """Crawl bảng KẾ HOẠCH KINH DOANH."""
+        """Crawl bảng KẾ HOẠCH KINH DOANH from the summary page."""
         url = _build_url(self.base_url, self.endpoint["summary_financial"], symbol=symbol.lower())
         soup = self.get_soup(url)
         if not soup:
             return None
 
-        heading = soup.find("h2", string=re.compile(r"KẾ HOẠCH KINH DOANH", re.I))
+        def _find_plan_heading(page):
+            return next(
+                (
+                    node for node in page.find_all(re.compile(r"^h[1-6]$"))
+                    if re.search(
+                        r"KẾ\s*HOẠCH\s*KINH\s*DOANH",
+                        node.get_text(" ", strip=True),
+                        re.I,
+                    )
+                ),
+                None,
+            )
+
+        heading = _find_plan_heading(soup)
         if not heading:
-            self.logger.info("Không tìm thấy phần KẾ HOẠCH KINH DOANH cho %s", symbol)
+            # The desktop page no longer includes this section for some symbols;
+            # the mobile summary page still publishes it. Try that page before
+            # treating the symbol as having no plan data.
+            mobile_url = url.replace("//cophieu68.vn/", "//m.cophieu68.vn/", 1)
+            if mobile_url == url:
+                mobile_url = url.replace("//www.cophieu68.vn/", "//m.cophieu68.vn/", 1)
+            if mobile_url != url:
+                mobile_soup = self.get_soup(mobile_url)
+                if mobile_soup:
+                    soup = mobile_soup
+                    heading = _find_plan_heading(soup)
+        if not heading:
+            self.logger.info(
+                "Không tìm thấy phần KẾ HOẠCH KINH DOANH trên desktop/mobile cho %s",
+                symbol,
+            )
             return None
 
         table = heading.find_next("table")
@@ -158,27 +219,41 @@ class ExtractCophieu68(Cophieu68BeautifulSoupCrawler):
             self.logger.info("Không tìm thấy bảng kế hoạch kinh doanh cho %s", symbol)
             return None
 
-        def _clean_number(val: str) -> float:
-            if not val:
-                return 0.0
-            val = re.sub(r"\(.*?\)", "", val)
-            val = val.replace(",", "").replace("%", "").strip()
-            try:
-                return float(val)
-            except ValueError:
-                return 0.0
+        def _parse_plan_and_actual(val: str) -> tuple[float, float]:
+            # The source puts the planned amount and the passed amount in the
+            # same cell, e.g. "46,619 (43.30)". The following column is a
+            # percentage and must not be loaded as the passed amount.
+            match = re.search(
+                r"^\s*([-+]?\d[\d,.]*)\s*(?:\(([-+]?\d[\d,.]*)\))?",
+                val,
+            )
+            if not match:
+                return 0.0, 0.0
+
+            def _number(raw: Optional[str]) -> float:
+                if not raw:
+                    return 0.0
+                raw = raw.replace(",", "").strip()
+                try:
+                    return float(raw)
+                except ValueError:
+                    return 0.0
+
+            return _number(match.group(1)), _number(match.group(2))
 
         rows = []
-        for tr in table.select("tr.border_bottom"):
-            tds = [td.get_text(strip=True) for td in tr.find_all("td")]
-            if len(tds) >= 5:
+        for tr in table.select("tr"):
+            tds = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
+            if len(tds) >= 5 and re.fullmatch(r"\d{4}", tds[0]):
+                planned_revenue, passed_revenue = _parse_plan_and_actual(tds[1])
+                planned_profit, passed_profit = _parse_plan_and_actual(tds[3])
                 rows.append(
                     BusinessPlanRow(
                         Year=tds[0],
-                        Plan_revenue=_clean_number(tds[1]),
-                        Pass_revenue=_clean_number(tds[2]),
-                        Plan_profit=_clean_number(tds[3]),
-                        Pass_profit=_clean_number(tds[4]),
+                        Plan_revenue=planned_revenue,
+                        Pass_revenue=passed_revenue,
+                        Plan_profit=planned_profit,
+                        Pass_profit=passed_profit,
                     ).__dict__
                 )
 
@@ -257,25 +332,45 @@ class ExtractCophieu68(Cophieu68BeautifulSoupCrawler):
         return results or None
 
     def crawl_details_income_statement(self, symbol: str, report_type: str) -> Optional[Dict]:
-        """Crawl income statement — table_0 của báo cáo chi tiết."""
+        """Crawl income statement by matching statement indicators."""
         reports = self._crawl_detailed_financial_report(symbol, report_type)
-        if not reports or "table_0" not in reports:
+        if not reports:
+            return None
+        dataframe = _select_financial_statement_table(
+            reports,
+            (
+                "thu nhập", "chi phí", "lợi nhuận",
+                "thu nhập lãi", "doanh thu",
+            ),
+            "table_0",
+        )
+        if dataframe is None:
             return None
         return IncomeStatement(
             symbol=symbol.upper(),
             report_type=report_type,
-            data=reports["table_0"],
+            data=financial_statement_records(dataframe),
         ).__dict__
 
     def crawl_details_balance_sheet(self, symbol: str, report_type: str) -> Optional[Dict]:
-        """Crawl balance sheet — table_1 của báo cáo chi tiết."""
+        """Crawl balance sheet by matching balance-sheet indicators."""
         reports = self._crawl_detailed_financial_report(symbol, report_type)
-        if not reports or "table_1" not in reports:
+        if not reports:
+            return None
+        dataframe = _select_financial_statement_table(
+            reports,
+            (
+                "tài sản", "nợ", "vốn chủ sở hữu",
+                "tiền mặt", "cho vay", "tiền gửi",
+            ),
+            "table_1",
+        )
+        if dataframe is None:
             return None
         return BalanceSheet(
             symbol=symbol.upper(),
             report_type=report_type,
-            data=reports["table_1"],
+            data=financial_statement_records(dataframe),
         ).__dict__
 
     # ------------------------------------------------------------------
@@ -465,60 +560,64 @@ class ExtractCophieu68(Cophieu68BeautifulSoupCrawler):
             metrics = StockFinancialRatios(symbol=symbol.upper())
             flex_details = soup.find_all("div", class_="flex_detail")
 
-            if len(flex_details) >= 10:
-                # Section 1: Giá + khối lượng
-                section1_values = flex_details[1].find_all("div")
-                if len(section1_values) >= 5:
-                    metrics.reference_price = section1_values[0].get_text(strip=True)
-                    metrics.open_price      = section1_values[1].get_text(strip=True)
-                    metrics.high_price      = section1_values[2].get_text(strip=True)
-                    metrics.low_price       = section1_values[3].get_text(strip=True)
-                    metrics.volume          = section1_values[4].get_text(strip=True).replace(",", "")
+            def _section_values(section_index: int) -> list[str]:
+                if len(flex_details) <= section_index:
+                    return []
+                return [
+                    value.get_text(" ", strip=True)
+                    for value in flex_details[section_index].find_all("div")
+                ]
 
-                # Section 2: Chỉ số tài chính
-                section2_values = flex_details[3].find_all("div")
-                if len(section2_values) >= 5:
-                    metrics.book_value = section2_values[0].get_text(strip=True)
-                    metrics.eps        = section2_values[1].get_text(strip=True)
-                    metrics.pe         = section2_values[2].get_text(strip=True)
-                    metrics.pb         = section2_values[3].get_text(strip=True)
-                    # FIX: StockFinancialRatios có roa + roe riêng, không có roa_roe
-                    roa_roe_raw = section2_values[4].get_text(strip=True)
-                    if "/" in roa_roe_raw:
-                        parts = roa_roe_raw.split("/")
-                        metrics.roa = parts[0].strip()
-                        metrics.roe = parts[1].strip() if len(parts) > 1 else None
-                    else:
-                        metrics.roa = roa_roe_raw
+            # Each section is optional in the source. Read available blocks
+            # independently so one missing block does not null every metric.
+            section1_values = _section_values(1)
+            if len(section1_values) >= 5:
+                metrics.reference_price = section1_values[0]
+                metrics.open_price = section1_values[1]
+                metrics.high_price = section1_values[2]
+                metrics.low_price = section1_values[3]
+                metrics.volume = section1_values[4].replace(",", "")
 
-                # Section 3: Thông tin thị trường
-                section3_values = flex_details[5].find_all("div")
-                if len(section3_values) >= 5:
-                    metrics.beta          = section3_values[0].get_text(strip=True)
-                    metrics.market_cap    = section3_values[1].get_text(strip=True)
-                    metrics.listed_volume = section3_values[2].get_text(strip=True)
-                    metrics.avg_volume_52w = section3_values[3].get_text(strip=True).replace(",", "")
-                    metrics.high_low_52w  = section3_values[4].get_text(strip=True)
+            section2_values = _section_values(3)
+            if len(section2_values) >= 5:
+                metrics.book_value = section2_values[0]
+                metrics.eps = section2_values[1]
+                metrics.pe = section2_values[2]
+                metrics.pb = section2_values[3]
+                roa_roe_raw = section2_values[4]
+                if "/" in roa_roe_raw:
+                    parts = roa_roe_raw.split("/", 1)
+                    metrics.roa = parts[0].strip()
+                    metrics.roe = parts[1].strip()
+                else:
+                    metrics.roa = roa_roe_raw
 
-                # Section 4: Nợ và vốn
-                section4_values = flex_details[7].find_all("div")
-                if len(section4_values) >= 5:
-                    metrics.debt             = section4_values[0].get_text(strip=True)
-                    metrics.equity           = section4_values[1].get_text(strip=True)
-                    metrics.debt_to_equity   = section4_values[2].get_text(strip=True)
-                    metrics.equity_to_assets = section4_values[3].get_text(strip=True)
-                    metrics.cash             = section4_values[4].get_text(strip=True)
+            section3_values = _section_values(5)
+            if len(section3_values) >= 5:
+                metrics.beta = section3_values[0]
+                metrics.market_cap = section3_values[1]
+                metrics.listed_volume = section3_values[2]
+                metrics.avg_volume_52w = section3_values[3].replace(",", "")
+                metrics.high_low_52w = section3_values[4]
 
-                # Section 5: Sức mạnh chỉ số
+            section4_values = _section_values(7)
+            if len(section4_values) >= 5:
+                metrics.debt = section4_values[0]
+                metrics.equity = section4_values[1]
+                metrics.debt_to_equity = section4_values[2]
+                metrics.equity_to_assets = section4_values[3]
+                metrics.cash = section4_values[4]
+
+            if len(flex_details) > 9:
                 section5_values = flex_details[9].find_all("div", recursive=False)
-                _power_fields = [
+                power_fields = [
                     "eps_power", "roe_power", "invest_efficiency",
                     "pb_power", "price_growth_power",
                 ]
-                for idx, val_div in enumerate(section5_values[:5]):
+                for idx, val_div in enumerate(section5_values[:len(power_fields)]):
                     inner = val_div.find_all("div")
                     if inner:
-                        setattr(metrics, _power_fields[idx], inner[-1].get_text(strip=True))
+                        setattr(metrics, power_fields[idx], inner[-1].get_text(strip=True))
 
             return metrics.__dict__
 

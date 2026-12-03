@@ -19,6 +19,8 @@ Không chứa:
 """
 from __future__ import annotations
 
+import json
+from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -29,7 +31,45 @@ from platforms.processing.base_processing_subsystem import ErrorLevel
 
 from flows.common.base_config import BasePipelineConfig, BaseExecutor
 from flows.common.context import ExecutionContext
+from flows.cophieu68_deploy_full_pipeline.data_contract.contract_gate import check_batch
+from flows.cophieu68_deploy_full_pipeline.data_contract.contracts import (
+    FinancialStatementMetricContract,
+)
+from flows.cophieu68_deploy_full_pipeline.ingestion.dto.extract_models import (
+    financial_statement_models,
+)
 from shared.logger.logger_setup import logger_manager
+
+
+def _financial_statement_row(model: Any) -> Dict[str, Any]:
+    row = asdict(model)
+    row.pop("financial_report_name", None)
+    row.pop("financial_report_type", None)
+    row.pop("update_time", None)
+    return row
+
+
+def _financial_statement_frame(rows: List[Dict[str, Any]]) -> Any:
+    return pl.DataFrame(
+        rows,
+        schema_overrides={
+            "metric_key": pl.String,
+            "symbol": pl.String,
+            "report_type": pl.String,
+            "year": pl.Int32,
+            "period": pl.String,
+            "time_report_type": pl.String,
+            "source_period": pl.String,
+            "source_indicator": pl.String,
+            "source_value": pl.String,
+            "metric_code": pl.String,
+            "metric_name_en": pl.String,
+            "metric_group": pl.String,
+            "metric_value": pl.Float64,
+            "currency": pl.String,
+            "unit": pl.String,
+        },
+    )
 
 
 class SilverProcessor:
@@ -64,9 +104,10 @@ class SilverProcessor:
     ) -> Optional[Any]:
         """
         Đọc bronze/<table_name>/ qua PolarsEngine (S3/MinIO).
-        Ưu tiên partition exact date, fallback full scan.
+        Ưu tiên partition ngày theo layout <table>/<YYYY-MM-DD>/ do Bronze ghi,
+        fallback full scan khi được cho phép.
         """
-        exact    = f"{self.base}/bronze/{table_name}/ingest_date={target_date}/*.parquet"
+        exact    = f"{self.base}/bronze/{table_name}/{target_date}/*.parquet"
         fallback = f"{self.base}/bronze/{table_name}/**/*.parquet"
 
         paths = [(exact, "exact")]
@@ -74,7 +115,12 @@ class SilverProcessor:
             paths.append((fallback, "fallback"))
         for path, label in paths:
             try:
-                df = self.polars.read_parquet(path)
+                read_options = (
+                    {"allow_missing_columns": True}
+                    if table_name == "financial_report_summary"
+                    else {}
+                )
+                df = self.polars.read_parquet(path, **read_options)
                 if not df.is_empty():
                     if label == "fallback":
                         self.logger.warning(
@@ -214,6 +260,42 @@ class SilverProcessor:
         if df is None:
             return {"rows_in": 0, "rows_out": 0, "silver_path": None}
         rows_in = len(df)
+        if "data_json" not in df.columns:
+            raise ValueError(
+                "bronze.financial_report_summary is missing data_json; "
+                "re-run extraction to produce structured financial indicators"
+            )
+        usable_payload = (
+            pl.col("data_json").is_not_null()
+            & ~pl.col("data_json").is_in(["", "None"])
+        )
+        legacy_rows = rows_in - df.filter(usable_payload).height
+        if legacy_rows:
+            self.logger.warning(
+                "[Silver] financial_report_summary ignored %d legacy rows without "
+                "data_json; rerun Bronze to refresh them",
+                legacy_rows,
+            )
+        df = df.filter(usable_payload)
+        if df.is_empty():
+            raise ValueError(
+                "bronze.financial_report_summary has no structured data_json payloads; "
+                "rerun extraction before serving"
+            )
+        for payload in df.get_column("data_json").to_list():
+            try:
+                parsed_payload = json.loads(payload)
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    "bronze.financial_report_summary contains invalid data_json"
+                ) from exc
+            if not isinstance(parsed_payload, dict) or not any(
+                isinstance(period_values, dict) and period_values
+                for period_values in parsed_payload.values()
+            ):
+                raise ValueError(
+                    "bronze.financial_report_summary contains an empty data_json payload"
+                )
         df = self._dedup(df, keys=["symbol", "report_type"], run_id=run_id,
                          source="bronze.financial_report_summary")
         df = self._add_audit(df, run_id)
@@ -250,35 +332,63 @@ class SilverProcessor:
         return {"rows_in": rows_in, "rows_out": len(df), "silver_path": path}
 
     def transform_income_statement(self, target_date: str, run_id: str) -> Dict[str, Any]:
-        """bronze/income_statement_* → silver/fact_income_statement"""
-        dfs = []
+        """Map source income statement rows to one standardized metric per row."""
+        records = []
         for rtype in ("quarter", "year"):
             df = self._read_bronze(f"income_statement_{rtype}", target_date)
             if df is not None:
-                dfs.append(df)
-        if not dfs:
+                records.extend(df.to_dicts())
+        if not records:
             return {"rows_in": 0, "rows_out": 0, "silver_path": None}
-        df = pl.concat(dfs, how="diagonal")
-        rows_in = len(df)
-        df = self._dedup(df, keys=["symbol", "report_type"], run_id=run_id,
-                         source="bronze.income_statement")
+        rows_in = len(records)
+        mapped = financial_statement_models(
+            records, symbol=None, report_type="quarter", statement_type="income_statement"
+        )
+        mapped_rows = [_financial_statement_row(record) for record in mapped]
+        check_batch(
+            FinancialStatementMetricContract,
+            mapped_rows,
+            name="silver.fact_income_statement",
+            logger=self.logger,
+            context={"run_id": run_id},
+            mode="fail",
+        )
+        df = _financial_statement_frame(mapped_rows)
+        df = self._dedup(
+            df, keys=["metric_key"], run_id=run_id,
+            source="bronze.income_statement",
+        )
         df = self._add_audit(df, run_id)
         path = self._write_silver(df, "fact_income_statement")
         return {"rows_in": rows_in, "rows_out": len(df), "silver_path": path}
 
     def transform_balance_sheet(self, target_date: str, run_id: str) -> Dict[str, Any]:
-        """bronze/balance_sheet_* → silver/fact_balance_sheet"""
-        dfs = []
+        """Map source balance sheet rows to one standardized metric per row."""
+        records = []
         for rtype in ("quarter", "year"):
             df = self._read_bronze(f"balance_sheet_{rtype}", target_date)
             if df is not None:
-                dfs.append(df)
-        if not dfs:
+                records.extend(df.to_dicts())
+        if not records:
             return {"rows_in": 0, "rows_out": 0, "silver_path": None}
-        df = pl.concat(dfs, how="diagonal")
-        rows_in = len(df)
-        df = self._dedup(df, keys=["symbol", "report_type"], run_id=run_id,
-                         source="bronze.balance_sheet")
+        rows_in = len(records)
+        mapped = financial_statement_models(
+            records, symbol=None, report_type="quarter", statement_type="balance_sheet"
+        )
+        mapped_rows = [_financial_statement_row(record) for record in mapped]
+        check_batch(
+            FinancialStatementMetricContract,
+            mapped_rows,
+            name="silver.fact_balance_sheet",
+            logger=self.logger,
+            context={"run_id": run_id},
+            mode="fail",
+        )
+        df = _financial_statement_frame(mapped_rows)
+        df = self._dedup(
+            df, keys=["metric_key"], run_id=run_id,
+            source="bronze.balance_sheet",
+        )
         df = self._add_audit(df, run_id)
         path = self._write_silver(df, "fact_balance_sheet")
         return {"rows_in": rows_in, "rows_out": len(df), "silver_path": path}
@@ -415,4 +525,9 @@ class SilverExecutor(BaseExecutor):
             "[SilverExecutor] Done rows_out=%d errors=%d",
             result["rows_out"], result["errors"],
         )
+        if result["errors"]:
+            raise RuntimeError(
+                f"Silver phase failed for {result['errors']} transform(s); "
+                "Serving must not consume stale Silver data"
+            )
         return result

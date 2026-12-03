@@ -139,3 +139,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
+
+# docker exec -it pipeline-runner python -m cli.main cophieu68 full --symbols ACB BCM BID BVH CTG FPT GAS GVR HDB HPG VCI PAN GMD MBB MSN PLX POW SAB SHB SSI STB TCB TPB VCB VYHM VIB VIC VJC VNM VPB VRE  --env dev

@@ -61,7 +61,7 @@ BEGIN
         valid_to = v_today - INTERVAL '1 day',
         is_current = FALSE,
         _pipeline_run_id = p_run_id
-    FROM staging.company_profile s
+    FROM staging.dim_company s
     WHERE d.symbol = UPPER(s.symbol)
       AND d.is_current = TRUE
       AND s._row_hash IS NOT NULL
@@ -126,7 +126,7 @@ BEGIN
         s._row_hash,
         NOW(),
         p_run_id
-    FROM staging.company_profile s
+    FROM staging.dim_company s
     LEFT JOIN normalized.dim_company d
         ON UPPER(s.symbol) = d.symbol AND d.is_current = TRUE
     WHERE s.symbol IS NOT NULL AND s.symbol != 'None'

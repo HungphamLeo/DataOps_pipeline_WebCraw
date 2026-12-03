@@ -184,6 +184,15 @@ class PolarsEngine:
             return target_path
         return f"{target_path.rstrip('/')}/part-0.parquet"
 
-    def read_parquet(self, path: str) -> Any:
+    def read_parquet(
+        self,
+        path: str,
+        *,
+        allow_missing_columns: bool = False,
+    ) -> Any:
         """Read Parquet from local path or S3."""
-        return pl.read_parquet(path, storage_options=self.config.storage_options or None)
+        return pl.read_parquet(
+            path,
+            storage_options=self.config.storage_options or None,
+            allow_missing_columns=allow_missing_columns,
+        )

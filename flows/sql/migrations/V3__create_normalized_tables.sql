@@ -200,3 +200,19 @@ CREATE TABLE IF NOT EXISTS normalized.fact_balance_sheet (
 
 CREATE INDEX IF NOT EXISTS idx_fact_balance_sheet_symbol
     ON normalized.fact_balance_sheet (symbol);
+
+-- normalized.fact_financial_report
+CREATE TABLE IF NOT EXISTS normalized.fact_financial_report (
+    symbol               TEXT             NOT NULL,
+    report_type          TEXT             NOT NULL,
+    data_json            JSONB,
+    ingest_date          DATE,
+    _ingested_at         TIMESTAMPTZ      DEFAULT NOW(),
+    _pipeline_run_id     TEXT,
+    CONSTRAINT pk_fact_financial_report PRIMARY KEY (symbol, report_type),
+    CONSTRAINT ck_fact_financial_report_data_object
+        CHECK (data_json IS NULL OR jsonb_typeof(data_json) = 'object')
+);
+
+CREATE INDEX IF NOT EXISTS idx_fact_financial_report_symbol
+    ON normalized.fact_financial_report (symbol);

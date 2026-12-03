@@ -21,6 +21,8 @@ Không chứa:
 """
 from __future__ import annotations
 
+import json
+from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import polars as pl
@@ -41,10 +43,12 @@ from flows.cophieu68_deploy_full_pipeline.data_contract.contracts import (StockP
                                                                             FinancialRatiosContract,FinancialReportSummaryContract,BusinessPlanContract,
                                                                 IncomeStatementContract,BalanceSheetContract, IndustrySectorContract,MarketTypeContract )
 from flows.cophieu68_deploy_full_pipeline.data_contract.contract_gate import check_batch
+from flows.cophieu68_deploy_full_pipeline.ingestion.dto.extract_models import (
+    StockFinancialReportSummary,
+)
 from shared.telemetry import RECORDS_PROCESSED, span
 from flows.cophieu68_deploy_full_pipeline.schema import (
     get_bronze_table,
-    ALL_BRONZE_TABLES,
 )
 
 
@@ -68,7 +72,7 @@ class BronzeIngester:
         self.engine           = engine
         self.base_path        = base_path
         self.logger           = getattr(engine, "logger", None) or logger_manager.get_logger(__name__)
-        self.governance_logger = governance_logger or self.logger
+        # self.governance_logger = governance_logger or self.logger
 
     # ------------------------------------------------------------------
     # Helpers
@@ -206,7 +210,7 @@ class BronzeIngester:
         Generic ingest — flatten → DQ → enforce schema từ schema_registry → write Parquet.
 
         Schema enforcement:
-          - Nếu table_name có trong ALL_BRONZE_TABLES → dùng TableDef.to_polars_schema()
+          - Nếu table_name có trong schema registry → dùng TableDef.to_polars_schema()
             (all Utf8 cho bronze layer, tự động bổ sung audit cols)
           - Fallback: all-Utf8 schema từ keys của record đầu tiên
         """
@@ -280,13 +284,14 @@ class BronzeExecutor(BaseExecutor):
         self.config  = config
         self.logger  = context.logger or logger_manager.get_logger(__name__)
 
-    def _gate(self, model, records, name, *, sym=None, bid=None) -> None:
-        """Contract gate ở chế độ warn. Siết sau bằng cách truyền mode="fail"."""
+    def _gate(self, model, records, name, *, sym=None, bid=None, mode="warn") -> None:
+        """Validate a batch and optionally stop the pipeline on bad records."""
         with span("validate_contract", contract=name, symbol=sym, rows=len(records)):
             check_batch(
                 model, records, name=name,
                 logger=logger_manager.get_logger("data_contract"),
                 context={"symbol": sym, "batch_id": bid, "run_id": self.context.run_id},
+                mode=mode,
             )
 
     def _step_trading(self, ext, ing, sym, bid, res) -> None:
@@ -330,7 +335,10 @@ class BronzeExecutor(BaseExecutor):
         rec = raw if isinstance(raw, dict) else getattr(raw, "__dict__", None)
         if not rec:
             return
-        self._gate(FinancialRatiosContract, [rec], "financial_ratios", sym=sym, bid=bid)
+        self._gate(
+            FinancialRatiosContract, [rec], "financial_ratios",
+            sym=sym, bid=bid, mode="fail",
+        )
         r = ing.ingest("financial_ratios", [rec], bid, self.context.run_id, sym)
         res["rows_ingested"] += r["rows"]
         
@@ -341,16 +349,22 @@ class BronzeExecutor(BaseExecutor):
             return
         records: List[Dict[str, Any]] = []
         for report_key, report_obj in raw.items():
-            df = getattr(report_obj, "data", None)
-            if df is None:
-                continue
-            try:
-                for row in df.to_dict(orient="records"):
-                    row["symbol"]      = sym.upper()
-                    row["report_type"] = report_key
-                    records.append(row)
-            except Exception:
-                continue
+            summary = getattr(report_obj, "data", None)
+            if not isinstance(summary, StockFinancialReportSummary):
+                raise TypeError(
+                    f"{report_key} returned "
+                    "unsupported financial report data: "
+                    f"{type(summary).__name__}"
+                )
+            records.append({
+                "symbol": sym.upper(),
+                "report_type": report_key,
+                "data_json": json.dumps(
+                    asdict(summary),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            })
         if not records:
             return
         self._gate(FinancialReportSummaryContract, records, "financial_report_summary", sym=sym, bid=bid)
@@ -375,18 +389,18 @@ class BronzeExecutor(BaseExecutor):
         raw = ext.crawl_details_income_statement(symbol=sym, report_type=report_type)
         if not raw:
             return
-        df = raw.get("data") if isinstance(raw, dict) else getattr(raw, "data", None)
-        if df is None:
+        extracted = raw.get("data") if isinstance(raw, dict) else getattr(raw, "data", None)
+        if not extracted:
             return
-        try:
-            records = df.to_dict(orient="records")
-            for row in records:
-                row["symbol"]      = sym.upper()
-                row["report_type"] = report_type
-        except Exception:
-            return
+        records = [
+            {**row, "symbol": sym.upper(), "report_type": report_type}
+            for row in extracted
+        ]
         table = f"income_statement_{report_type}"
-        self._gate(IncomeStatementContract, records, table, sym=sym, bid=bid)
+        self._gate(
+            IncomeStatementContract, records, table,
+            sym=sym, bid=bid, mode="fail",
+        )
         r = ing.ingest(table, records, bid, self.context.run_id, sym)
         res["rows_ingested"] += r["rows"]
         
@@ -394,18 +408,18 @@ class BronzeExecutor(BaseExecutor):
         raw = ext.crawl_details_balance_sheet(symbol=sym, report_type=report_type)
         if not raw:
             return
-        df = raw.get("data") if isinstance(raw, dict) else getattr(raw, "data", None)
-        if df is None:
+        extracted = raw.get("data") if isinstance(raw, dict) else getattr(raw, "data", None)
+        if not extracted:
             return
-        try:
-            records = df.to_dict(orient="records")
-            for row in records:
-                row["symbol"]      = sym.upper()
-                row["report_type"] = report_type
-        except Exception:
-            return
+        records = [
+            {**row, "symbol": sym.upper(), "report_type": report_type}
+            for row in extracted
+        ]
         table = f"balance_sheet_{report_type}"
-        self._gate(BalanceSheetContract, records, table, sym=sym, bid=bid)
+        self._gate(
+            BalanceSheetContract, records, table,
+            sym=sym, bid=bid, mode="fail",
+        )
         r = ing.ingest(table, records, bid, self.context.run_id, sym)
         res["rows_ingested"] += r["rows"]
         
